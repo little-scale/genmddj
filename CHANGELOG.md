@@ -2,6 +2,21 @@
 
 All notable changes to genmddj. Versions increment by **0.01**.
 
+## v0.29 — 2026-12-01
+
+### Added
+- Experimental **`γxx`** CSM command in PHRASE and TABLE for PERC on F3. Nonzero
+  values clock the YM2612's hardware retriggers; `γ00` returns to ordinary PERC.
+  CSM follows F3's note gate and mixer state, and yields Timer A to KIT/WAVE
+  without changing DAC playback cadence. The other four Greek glyphs remain reserved.
+
+### Fixed
+- Extended YM commands no longer replace the PHRASE row index while checking the
+  instrument, so a command on a rest cannot accidentally replay another row's note.
+- Alpha, Beta and Gamma on command-only PHRASE rows now check the channel's
+  current instrument instead of the hidden IN value. This fixes Beta being
+  silently ignored when a valid FM patch is playing but slot 00 is not FM.
+
 ## v0.28 — 2026-11-19
 
 ### Added

@@ -2350,6 +2350,78 @@ PERC_AUDIO_SONG = """    tst.b   $00FFD971
 .tpadone:
 """
 
+# Leave note 00 held while changing only the hardware retrigger clock on rest rows.
+CSM_AUDIO_SONG = PERC_AUDIO_SONG.replace('    clr.b   play_from', """    move.b  #CMD_GAMMA, phrases+4*4+2
+    move.b  #1, phrases+4*4+1             ; rest's hidden IN points at the ordinary FM base patch
+    move.b  #$80, phrases+4*4+3
+    move.b  #CMD_GAMMA, phrases+8*4+2
+    move.b  #1, phrases+8*4+1
+    move.b  #$C0, phrases+8*4+3
+    move.b  #CMD_GAMMA, phrases+12*4+2
+    move.b  #1, phrases+12*4+1
+    clr.b   phrases+12*4+3
+    clr.b   proj_groove
+    move.l  #$06060606, grooves
+    move.l  #$06060606, grooves+4
+    move.l  #$06060606, grooves+8
+    move.l  #$06060606, grooves+12
+    clr.b   play_from""")
+
+# Fixture 2: CSM requested on the note row; stop the direct PCM fixture, run WAVE
+# briefly, toggle F3 mute, then stop the real transport. Record the driver's actual
+# applied CSM state alongside the mailbox request and streaming flag.
+CSM_HELD_SONG = PERC_AUDIO_SONG.replace('    clr.b   play_from', """    move.b  #CMD_GAMMA, phrases+2
+    move.b  #$C0, phrases+3
+    clr.b   play_from""")
+
+def csm_handoff_probe():
+    events = {
+        40: '',
+        70: '',
+        82: '',
+        90: '    addq.b  #1, Z80_RAM+$1FF4\n',
+        93: '',
+        96: '''    move.b  #1, Z80_RAM+$1FCC
+    addq.b  #1, Z80_RAM+$1FCB
+''',
+        102: '',
+        106: '    addq.b  #1, Z80_RAM+$1FF4\n',
+        109: '',
+        118: '',
+        128: '',
+        142: '',
+    }
+    out = '    movem.l d0-d7/a0-a6, -(sp)\n'
+    out += '''    cmpi.w  #114, g_ticks
+    bne.s   .tcsm_unmute
+    move.w  #4, mix_mute
+.tcsm_unmute:
+    cmpi.w  #124, g_ticks
+    bne.s   .tcsm_stop
+    clr.w   mix_mute
+.tcsm_stop:
+    cmpi.w  #136, g_ticks
+    bne.s   .tcsm_read
+    bsr     toggle_play
+.tcsm_read:
+'''
+    for idx, (frame, action) in enumerate(events.items()):
+        addr = 0xFFD9A0+idx*4
+        out += f'''    cmpi.w  #{frame}, g_ticks
+    bne.s   .tcs_next{idx}
+    move.w  #$0100, Z80_BUSREQ
+.tcs_z{idx}:
+    btst    #0, Z80_BUSREQ
+    bne.s   .tcs_z{idx}
+{action}    move.b  Z80_RAM+$1F7D, ${addr:06X}
+    move.b  Z80_RAM+$1FF7, ${addr+1:06X}
+    move.b  Z80_RAM+$1FC0, ${addr+2:06X}
+    move.b  Z80_RAM+$1F7A, ${addr+3:06X}
+    move.w  #0, Z80_BUSREQ
+.tcs_next{idx}:
+'''
+    return out + '    movem.l (sp)+, d0-d7/a0-a6\n'
+
 PERC_MODE_LOGGER = """    movem.l d0/a0/a6, -(sp)
     move.w  g_ticks, d0
     cmpi.w  #30, d0
@@ -2508,7 +2580,7 @@ PERC_PITCHED_TSP = """    tst.b   $00FFD987
 .tpptdone:
 """
 
-# Extended alpha/beta commands are masked, type-safe global YM writes. Gamma through theta
+# Extended alpha/beta commands are masked, type-safe global YM writes. Delta through theta
 # have real glyphs but remain outside CMD_LAST and are removed by loaded-song sanitization.
 EXTENDED_YM_COMMANDS = """    tst.b   $00FFD8AF
     bne     .tey_done
@@ -2529,8 +2601,10 @@ EXTENDED_YM_COMMANDS = """    tst.b   $00FFD8AF
     move.b  #CMD_ALPHA, 2(a1)
     move.b  #$FF, 3(a1)
     clr.b   ym_testdirty
+    moveq   #4, d0                        ; the phrase caller still needs its row after instrument lookup
     moveq   #0, d1
     bsr     exec_cmd
+    move.b  d0, $00FFD8E0
     move.b  ym_test21, $00FFD8B0
     move.b  ym_testdirty, $00FFD8B1
 
@@ -2589,16 +2663,22 @@ EXTENDED_YM_COMMANDS = """    tst.b   $00FFD8AF
     move.b  ym_test2c, $00FFD8C4
     move.b  ym_testdirty, $00FFD8C5
 
-    ; Only alpha/beta survive imported-song validation; gamma remains reserved.
+    ; Alpha, beta and gamma survive imported-song validation; delta remains reserved.
     move.b  #CMD_ALPHA, phrases+2
     move.b  #CMD_BETA, phrases+PHRASE_SIZE+2
     move.b  #CMD_GAMMA, phrases+(2*PHRASE_SIZE)+2
+    move.b  #CMD_DELTA, phrases+(3*PHRASE_SIZE)+2
+    move.b  #CMD_GAMMA, tbl_ram+t_cmd
+    move.b  #CMD_DELTA, tbl_ram+TROW+t_cmd
     bsr     sanitize_song
     move.b  phrases+2, $00FFD8C6
     move.b  phrases+PHRASE_SIZE+2, $00FFD8C7
     move.b  phrases+(2*PHRASE_SIZE)+2, $00FFD8C8
+    move.b  phrases+(3*PHRASE_SIZE)+2, $00FFD8D7
+    move.b  tbl_ram+t_cmd, $00FFD8D8
+    move.b  tbl_ram+TROW+t_cmd, $00FFD8D9
 
-    ; PHRASE cycles Z -> alpha -> beta -> blank, and wraps backwards to beta.
+    ; PHRASE cycles Z -> alpha -> beta -> gamma -> blank, and wraps backwards to gamma.
     move.b  #SCR_PHRASE, cur_screen
     clr.b   cur_phrase
     clr.b   cur_row
@@ -2611,11 +2691,13 @@ EXTENDED_YM_COMMANDS = """    tst.b   $00FFD8AF
     move.b  phrases+2, $00FFD8CA
     bsr     edit_value
     move.b  phrases+2, $00FFD8CB
+    bsr     edit_value
+    move.b  phrases+2, $00FFD8DA
     moveq   #4, d2
     bsr     edit_value
     move.b  phrases+2, $00FFD8CC
 
-    ; TABLE also cycles Z -> alpha -> beta -> blank.
+    ; TABLE also cycles Z -> alpha -> beta -> gamma -> blank.
     move.b  #SCR_TABLE, cur_screen
     clr.b   cur_table
     move.b  #1, cur_row
@@ -2628,6 +2710,8 @@ EXTENDED_YM_COMMANDS = """    tst.b   $00FFD8AF
     move.b  tbl_ram+t_cmd, $00FFD8CE
     bsr     edit_value
     move.b  tbl_ram+t_cmd, $00FFD8CF
+    bsr     edit_value
+    move.b  tbl_ram+t_cmd, $00FFD8DB
 
     ; TABLE has no instrument byte: resolve against the owning channel's current instrument.
     lea     ch_state, a6
@@ -2669,6 +2753,66 @@ EXTENDED_YM_COMMANDS = """    tst.b   $00FFD8AF
     move.b  #2, ym_testdirty
     bsr     ym_test_reset
     move.b  ym_testdirty, $00FFD8D6
+
+    ; Gamma has a narrower guard than alpha/beta and TABLE uses the current instrument.
+    move.b  #CMD_GAMMA, t_cmd(a1)
+    move.b  #$71, t_prm(a1)
+    move.b  #2, c_track(a6)
+    clr.b   c_instr(a6)                   ; ordinary FM on F3 -> reject
+    bsr     exec_cmd
+    move.b  csm_rate, $00FFD8DC
+    move.b  #2, c_instr(a6)                ; PERC on F1 -> reject
+    clr.b   c_track(a6)
+    bsr     exec_cmd
+    move.b  csm_rate, $00FFD8DD
+    move.b  #2, c_track(a6)                ; PERC on F3 -> accept
+    bsr     exec_cmd
+    move.b  csm_rate, $00FFD8DE
+    move.b  #2, t_prm(a1)                 ; wrong physical voice, even with a valid F3 track number
+    clr.b   c_type(a6)
+    bsr     exec_cmd
+    move.b  csm_rate, $00FFD8E1
+    bsr     ym_test_reset
+    move.b  csm_rate, $00FFD8DF
+
+    ; Reproduce the hardware report: F1 is holding FM 03; a command-only row
+    ; still has its default IN=00, but slot 00 is no longer an FM instrument.
+    move.b  #3, instrum+i_type
+    clr.b   instrum+3*INSTR_SIZE+i_type
+    move.b  #1, c_type(a6)
+    clr.b   c_track(a6)
+    move.b  #3, c_instr(a6)
+    lea     phrases, a1
+    moveq   #16, d1                        ; phrase row 04; use the real nonzero row offset
+    move.b  #$FF, (a1,d1.w)
+    clr.b   (1,a1,d1.w)
+    move.b  #CMD_BETA, (2,a1,d1.w)
+    move.b  #$20, (3,a1,d1.w)
+    clr.b   ym_test2c
+    clr.b   ym_testdirty
+    bsr     exec_cmd
+    move.b  ym_test2c, $00FFD8E2
+    move.b  ym_testdirty, $00FFD8E3
+    clr.b   (3,a1,d1.w)                   ; beta00 on a rest must reach the chip too
+    clr.b   ym_testdirty
+    bsr     exec_cmd
+    move.b  ym_test2c, $00FFD8E4
+    move.b  ym_testdirty, $00FFD8E5
+
+    ; Reverse the mismatch: stale FM IN must not let a current TONE trigger Beta.
+    clr.b   c_instr(a6)
+    move.b  #3, (1,a1,d1.w)
+    move.b  #$20, (3,a1,d1.w)
+    clr.b   ym_testdirty
+    bsr     exec_cmd
+    move.b  ym_test2c, $00FFD8E6
+    move.b  ym_testdirty, $00FFD8E7
+
+    ; A real note still uses the new FM instrument, not the previous TONE one.
+    move.b  #48, (a1,d1.w)
+    bsr     exec_cmd
+    move.b  ym_test2c, $00FFD8E8
+    move.b  ym_testdirty, $00FFD8E9
     movem.l (sp)+, d0-d7/a0-a6
 .tey_done:
 """
@@ -3835,6 +3979,62 @@ def t_perc_audio_mode():
     assert min(levels) > 80.0, 'not all four CH3 operator pitches are audible: %r' % levels
     return 'CH3 $40/$00 transition applied; four no-DAC fundamentals %.0f/%.0f/%.0f/%.0f' % tuple(levels)
 
+def t_csm_audio():
+    """Real phrase commands sound at both Timer A rates and restore ordinary F3."""
+    rom = build_rom('csm_audio', boot_inject=CSM_AUDIO_SONG, kitless=True)
+    run_rom(rom, 123)
+    with wave.open(rom + '.ppm.wav', 'rb') as wav:
+        rate = wav.getframerate()
+        raw = wav.readframes(wav.getnframes())
+    pcm = struct.unpack('<%dh' % (len(raw)//2), raw)
+    mono = [(l+r)*0.5 for l, r in zip(pcm[::2], pcm[1::2])]
+
+    def tone(a, b, freq):
+        seg = mono[int(a*rate):int(b*rate)]
+        omega = 2*math.pi*freq/rate
+        re = sum(x*math.cos(i*omega) for i, x in enumerate(seg))
+        im = sum(x*math.sin(i*omega) for i, x in enumerate(seg))
+        return math.hypot(re, im)/len(seg)
+
+    first = tone(0.90, 1.16, 104.0)
+    second = tone(1.30, 1.56, 208.0)
+    before = tone(0.50, 0.76, 164.5)
+    restored = tone(1.71, 1.97, 164.5)
+    assert min(before, restored) > 60 and 0.75 < restored/before < 1.25, \
+        'ordinary PERC did not return (pre/post levels %r)' % [(before, restored)]
+    assert first > 5*tone(0.50, 0.76, 104.0) and first > 10, 'missing CSM pulse at 104 Hz: %r' % first
+    assert second > 5*tone(1.71, 1.97, 208.0) and second > 10, 'missing CSM pulse at 208 Hz: %r' % second
+    return 'kitless F3 audio tracks 104/208 Hz hardware clocks and gamma00 restores the original tone'
+
+def t_csm_dac_handoff():
+    """Check CSM -> paced PCM/WAVE -> CSM plus mute and transport Stop."""
+    rom = build_rom('csm_handoff', boot_inject=CSM_HELD_SONG,
+                    frame_inject=FRAME_LOGGER + csm_handoff_probe())
+    ram = run_rom(rom, 174)
+    snaps = [list(ram[0xD9A0+i:0xD9A4+i]) for i in range(0, 48, 4)]
+    csm_on = [0xC0, 0xC0, 0]
+    dac_on = [0, 0xC0, 1]
+    off = [0, 0, 0]
+    assert [s[:3] for s in snaps] == [
+        csm_on, dac_on, dac_on, dac_on, csm_on, csm_on, dac_on, dac_on,
+        csm_on, off, csm_on, off,
+    ], 'unexpected CSM/mailbox/DAC handoff states %r' % snaps
+    feed = ring(ram)
+    control = run_rom(build_rom('csm_handoff_control', boot_inject=PERC_AUDIO_SONG,
+                                frame_inject=FRAME_LOGGER + csm_handoff_probe()), 174)
+    baseline_pcm = (control[0xD9AB]-control[0xD9A7]) & 255
+    pcm_feeds = (snaps[2][3]-snaps[1][3]) & 255
+    assert abs((pcm_feeds-baseline_pcm+128) % 256-128) <= 12, \
+        'PCM changed cadence relative to control: %d vs %d (wrapped)' % (pcm_feeds, baseline_pcm)
+    baseline_wave = ring(control)
+    wave_counts = [(feed[(f+1)&63]-feed[f&63]) & 255 for f in range(97, 106)]
+    wave_control = [(baseline_wave[(f+1)&63]-baseline_wave[f&63]) & 255 for f in range(97, 106)]
+    # The emulator has frame-to-frame variation even in the control (notably at frame 100).
+    # Compare matching intervals, not the ideal timer cadence in every video frame.
+    assert sum(wave_counts) >= 0.98*sum(wave_control) and max(wave_counts) <= 185, \
+        'WAVE changed cadence relative to control: %r vs %r' % (wave_counts, wave_control)
+    return 'PCM and WAVE take priority at baseline cadence; mute/Stop release CSM'
+
 def t_perc_base_patch():
     """Warm PERC resets and live TL helpers consistently read the referenced BASE patch."""
     ram = run_rom(build_rom('perc_base_patch', boot_inject=PERC_BASE_PATCH), 35)
@@ -3865,7 +4065,7 @@ def t_fm_fswp_command():
     return 'FM override/disable/restore; WAVE bank retained; PERC F3-only guard'
 
 def t_extended_ym_commands():
-    """Alpha/beta safely mask and emit $21/$2C; the other five glyphs stay reserved."""
+    """Alpha/beta masks and Gamma scope; edit and validate the three active glyphs."""
     ram = run_rom(build_rom('extended_ym_commands', boot_inject=EXTENDED_YM_COMMANDS), 35)
     assert list(ram[0xD8B0:0xD8B4]) == [0x38, 1, 0x28, 3], \
         'alpha/beta masking or dirty flags %r' % list(ram[0xD8B0:0xD8B4])
@@ -3877,20 +4077,25 @@ def t_extended_ym_commands():
         'PERC F3-only alpha/beta routing %r' % list(ram[0xD8C0:0xD8C3])
     assert list(ram[0xD8C3:0xD8C6]) == [0, 0, 3], \
         'transport reset shadow %r' % list(ram[0xD8C3:0xD8C6])
-    assert list(ram[0xD8C6:0xD8C9]) == [27, 28, 0], \
+    assert list(ram[0xD8C6:0xD8C9]) == [27, 28, 29] and list(ram[0xD8D7:0xD8DA]) == [0, 29, 0], \
         'active/reserved command sanitization %r' % list(ram[0xD8C6:0xD8C9])
-    assert list(ram[0xD8C9:0xD8D0]) == [27, 28, 0, 28, 27, 28, 0], \
+    assert list(ram[0xD8C9:0xD8D0]) == [27, 28, 29, 29, 27, 28, 29] and ram[0xD8DA:0xD8DC] == b'\x00\x00', \
         'PHRASE/TABLE extended-command cycling %r' % list(ram[0xD8C9:0xD8D0])
     assert list(ram[0xD8D0:0xD8D4]) == [0x18, 1, 0, 0], \
         'TABLE current-instrument routing %r' % list(ram[0xD8D0:0xD8D4])
     assert list(ram[0xD8D4:0xD8D7]) == [0, 0, 2], \
         'lazy test-register reset contract %r' % list(ram[0xD8D4:0xD8D7])
+    assert list(ram[0xD8DC:0xD8E0]) == [0, 0, 0x71, 0], \
+        'Gamma rejected valid TABLE or accepted an incompatible voice: %r' % list(ram[0xD8DC:0xD8E0])
+    assert list(ram[0xD8E0:0xD8E2]) == [4, 0x71], 'lost phrase row or PSG bypassed Gamma guard'
+    assert list(ram[0xD8E2:0xD8EA]) == [0x20, 2, 0, 2, 0, 0, 0x20, 2], \
+        'rest/note Beta instrument resolution: %r' % list(ram[0xD8E2:0xD8EA])
     symbols = os.path.join(BUILD, 'cmd_symbols.bin')
     data = open(symbols, 'rb').read()
     assert len(data) == 7 * 2 * 32, 'extended symbol bank is %d bytes' % len(data)
     assert len({data[i*32:(i+1)*32] for i in range(7)}) == 7, \
         'one or more reserved normal glyphs are duplicates'
-    return 'alpha/beta masks, routing, type guards and lazy reset; seven glyphs; gamma-theta reserved'
+    return 'alpha/beta masks, Gamma F3 PERC guard, lazy reset; delta-theta reserved'
 
 def t_fm_prewarm():
     """Stopped-load prediction scans first chains, warms three FM patches per pass, and cancels on start."""
@@ -4149,6 +4354,8 @@ TESTS = [
     ('perc_pitched_tsp', t_perc_pitched_tsp),
     ('fm_fswp_command', t_fm_fswp_command),
     ('extended_ym_commands', t_extended_ym_commands),
+    ('csm_audio', t_csm_audio),
+    ('csm_dac_handoff', t_csm_dac_handoff),
     ('fm_simultaneous', t_fm_simultaneous),
     ('fm_prewarm', t_fm_prewarm),
     ('cut_primes_insert', t_cut_primes_insert),

@@ -410,8 +410,11 @@ c_fswpovr    equ (c_fswpcfg+NCH+1)&$FFFFFFFE  ; aligned word: bit per track whos
 b_set        equ c_fswpovr+2                  ; valid FM/PERC B command occurred on this phrase row
 ym_test21    equ b_set+1                      ; alpha command: masked global YM register $21 value
 ym_test2c    equ ym_test21+1                  ; beta command: masked global YM register $2C value
-ym_testdirty equ ym_test2c+1                  ; bit0=$21 pending, bit1=$2C pending
-PLAYER_RAM_END equ ym_testdirty+1
+ym_testdirty equ ym_test2c+1                  ; bit0=$21, bit1=$2C, bit2=CSM mailbox pending
+csm_rate     equ ym_testdirty+1               ; gamma: requested Timer A high byte ($00 = off)
+csm_wire     equ csm_rate+1                   ; gated request sent to the sound driver
+csm_key      equ csm_wire+1                   ; fallback F3 manual $28 byte when CSM releases
+PLAYER_RAM_END equ csm_key+1
     ifgt PLAYER_RAM_END-$00FFDFE0
         fail "player/command state overruns into perc_live ($FFDFE0)"
     endc
@@ -471,14 +474,14 @@ t_vol      equ 0                    ; volume column ($FF = no change)
 t_tsp      equ 1                    ; transposition, signed semitones
 t_cmd      equ 2                    ; command
 t_prm      equ 3                    ; command parameter
-CMD_ALPHA  equ 27                   ; extended command glyphs: alpha and beta are active
+CMD_ALPHA  equ 27                   ; extended command glyphs: alpha, beta and gamma are active
 CMD_BETA   equ 28
-CMD_GAMMA  equ 29                   ; reserved glyphs -- not selectable or valid song commands yet
-CMD_DELTA  equ 30
+CMD_GAMMA  equ 29                   ; Timer A CSM retrigger rate for F3 PERC
+CMD_DELTA  equ 30                   ; delta through theta are reserved
 CMD_EPSILON equ 31
 CMD_ZETA   equ 32
 CMD_THETA  equ 33
-CMD_LAST   equ CMD_BETA             ; highest command currently available to the editor/song validator
+CMD_LAST   equ CMD_GAMMA            ; highest command currently available to the editor/song validator
 CMD_EXT_COUNT equ 7
 CMD_EXT_TILE equ $00F1              ; normal alpha..theta at $F1-$F7; inverse at $F8-$FE
 NINSTR     equ 32
@@ -8425,6 +8428,9 @@ ym_test_init:                             ; cold boot: initialise shadows withou
     clr.b   ym_test21
     clr.b   ym_test2c
     clr.b   ym_testdirty
+    clr.b   csm_rate
+    clr.b   csm_wire
+    move.b  #2, csm_key
     rts
 
 ym_test_reset:                            ; restore only test registers which may actually be active
@@ -8438,7 +8444,57 @@ ym_test_reset:                            ; restore only test registers which ma
 .ytr_clear:
     clr.b   ym_test21
     clr.b   ym_test2c
-                                            ; retain an already-pending zero command in ym_testdirty
+    clr.b   csm_rate
+    tst.b   csm_wire
+    beq.s   .ytr_key
+    clr.b   csm_wire
+    bset    #2, ym_testdirty
+.ytr_key:
+    move.b  #2, csm_key                   ; never restore the old manual F3 key on transport reset
+                                           ; retain already-pending zero commands in ym_testdirty
+    rts
+
+csm_refresh:                             ; after compose: apply the logical F3 gate, mixer and stem mask
+    move.b  csm_rate, d0
+    or.b    csm_wire, d0
+    beq     .csr_done                     ; no CSM: no extra sound writes or mailbox work
+    moveq   #2, d3                       ; default fallback = F3 key-off
+    tst.b   ch3_spc
+    beq.s   .csr_off
+    tst.b   ch_state+2*CHSIZE+c_keyon
+    beq.s   .csr_off
+    tst.b   ch_state+2*CHSIZE+c_trig      ; defer until the note's patch/frequencies have been queued
+    bne.s   .csr_off
+    bsr     mix_effective
+    btst    #2, d0
+    beq.s   .csr_off
+    tst.b   player_active
+    beq.s   .csr_key
+    move.w  player_mask, d0
+    btst    #2, d0
+    beq.s   .csr_off
+.csr_key:
+    moveq   #0, d0
+    move.b  perc_keys, d0
+    lea     perc_keymap, a0
+    move.b  (a0,d0.w), d3
+    lsl.b   #4, d3
+    ori.b   #2, d3                       ; restore PERC's ordinary operator mask on a hand-back
+    move.b  csm_rate, d0
+    bra.s   .csr_save
+.csr_off:
+    moveq   #0, d0
+.csr_save:
+    cmp.b   csm_key, d3
+    beq.s   .csr_rate
+    move.b  d3, csm_key
+    bset    #2, ym_testdirty
+.csr_rate:
+    cmp.b   csm_wire, d0
+    beq.s   .csr_done
+    move.b  d0, csm_wire
+    bset    #2, ym_testdirty
+.csr_done:
     rts
 
 silence_all:                              ; STOP: cut every ringing voice -- FM key-off, PSG vol-off, wave DAC feed
@@ -9720,7 +9776,7 @@ engine_tick:
     or.b    d5, d0
     or.b    repatch, d0                   ; a pending patch re-push also needs a push
     or.b    g_lfo_dirty, d0               ; ...as does a global-LFO ($22) change
-    or.b    ym_testdirty, d0              ; ...or an alpha/beta write/reset
+    or.b    ym_testdirty, d0              ; ...or an extended YM write/reset
     or.b    fm_pre_mask, d0               ; ...or background FM patch prewarming after a song load
     beq.s   .sret
     bsr     fm_prewarm_service            ; append up to two silent channel patches to this stopped SCB
@@ -9837,13 +9893,14 @@ engine_tick:
     bclr    #7, clu_claim                  ; C00 guard is one-tick only; the released ownership bits persist
     bsr     fmlfo_tick                    ; fold the 16 software FM LFOs into the YM write list (a5/d5)
     bsr     flush_fm_keyons               ; all prepared FM voices now start back-to-back
+    bsr     csm_refresh
     move.b  d6, scb_count
     move.b  d5, ym_count
     move.b  d6, d0
     or.b    d5, d0
     or.b    repatch, d0                   ; a pending patch re-push also needs a push
     or.b    g_lfo_dirty, d0               ; ...as does a global-LFO ($22) change
-    or.b    ym_testdirty, d0              ; ...or an alpha/beta write/reset
+    or.b    ym_testdirty, d0              ; ...or an extended YM write/reset
     beq.s   .nopush
     bsr     push_scb
 .nopush:
@@ -10562,7 +10619,7 @@ advance_ch:                               ; a6 = channel
     lea     c_rtdrop, a2
     clr.b   (a2,d2.w)                       ; ...and reset the decay
 .rt_keep:
-    move.b  (2,a1,d1.w), d2               ; phrase command (A-Z=1..26, alpha/beta=27/28)
+    move.b  (2,a1,d1.w), d2               ; phrase command (A-Z=1..26, alpha/beta/gamma=27..29)
     cmpi.b  #8, d2                         ; H = HOP -> jump to PR row (phrase-structural, stays here)
     beq     .cmd_hop
     cmpi.b  #9, d2                         ; I xx = iteration: gate the note by a repeat mask
@@ -11575,18 +11632,20 @@ is_live_silent:                           ; a6 = channel -> d0 = 1 if LIVE mode 
     rts
 
 ; ============================================================
-; exec_cmd -- the shared voice-command executor, including extended alpha/beta YM tests. a1 = row (cmd@+2,
+; exec_cmd -- the shared voice-command executor, including extended YM commands. a1 = row (cmd@+2,
 ; prm@+3), d1 = row offset, a6 = channel. Runs the command's effect and returns; the CALLER
 ; resolves the note (advance_ch falls into .cmddone) or not (table_cmd). The phrase-structural
 ; commands (H I J) and global ones (T W) are NOT here -- advance_ch keeps those inline. The
 ; local .cmddone is just an rts, so the handlers move in verbatim (they end `bra .cmddone`).
 ; ============================================================
 exec_cmd:
-    move.b  (2,a1,d1.w), d2               ; command code (A-Z=1..26, alpha/beta=27/28)
+    move.b  (2,a1,d1.w), d2               ; command code (A-Z=1..26, alpha/beta/gamma=27..29)
     cmpi.b  #CMD_ALPHA, d2                 ; alpha xx = masked YM test register $21
     beq     .cmd_alpha
     cmpi.b  #CMD_BETA, d2                  ; beta xx = masked YM DAC/test register $2C
     beq     .cmd_beta
+    cmpi.b  #CMD_GAMMA, d2                 ; gamma xx = guarded F3 CSM timer request
+    beq     .cmd_csm
     cmpi.b  #17, d2                        ; Q xy = one-shot ALGO(x)+FB(y) override
     beq     .cmd_q
     cmpi.b  #24, d2                        ; X xx = volume (carrier TL)
@@ -11631,30 +11690,40 @@ exec_cmd:
     bra.s   .cmd_test
 .cmd_beta:
     moveq   #$28, d4                       ; musical subset only: DAC bit 9 + DAC broadcast
+    bra.s   .cmd_test
+.cmd_csm:
+    cmpi.b  #2, c_track(a6)
+    bne     .cmddone
+    moveq   #-1, d4                        ; distinct from the alpha/beta masks
 .cmd_test:
     cmpi.b  #1, c_type(a6)                 ; only a physical FM channel may issue a YM test write
     bne     .cmddone
-    moveq   #0, d0                         ; resolve the PHRASE row's effective instrument
     move.l  a1, d3
     cmpi.l  #tbl_ram, d3
     blo.s   .ct_phrase
     cmpi.l  #tbl_ram+(NTABLE*TBL_ROWS*TROW), d3
     blo.s   .ct_current                     ; TABLE rows use the owning channel's current instrument
 .ct_phrase:
-    move.b  (1,a1,d1.w), d0
-    cmpi.b  #$FF, d0
+    cmpi.b  #$FF, (a1,d1.w)                ; a rest can retain a hidden IN byte (default $00)
+    beq.s   .ct_current                    ; only a new note changes the effective instrument
+    moveq   #0, d3                         ; resolve the instrument without clobbering d0 (PHRASE row)
+    move.b  (1,a1,d1.w), d3
+    cmpi.b  #$FF, d3
     bne.s   .ct_havei
 .ct_current:
-    move.b  c_instr(a6), d0
+    moveq   #0, d3
+    move.b  c_instr(a6), d3
 .ct_havei:
-    cmpi.w  #NINSTR, d0
+    cmpi.w  #NINSTR, d3
     bhs     .cmddone
-    mulu.w  #INSTR_SIZE, d0
+    mulu.w  #INSTR_SIZE, d3
     lea     instrum, a4
-    adda.w  d0, a4
-    move.b  (i_type,a4), d0
+    move.b  (i_type,a4,d3.w), d3
+    tst.b   d4
+    bmi.s   .ct_csm
+    tst.b   d3
     beq.s   .ct_typeok                       ; genuine FM instrument
-    cmpi.b  #5, d0                          ; PERC is also YM FM, but valid only on F3
+    cmpi.b  #5, d3                          ; PERC is also YM FM, but valid only on F3
     bne     .cmddone
     cmpi.b  #2, c_track(a6)
     bne     .cmddone
@@ -11669,6 +11738,11 @@ exec_cmd:
 .ct_beta:
     move.b  d2, ym_test2c
     bset    #1, ym_testdirty
+    bra     .cmddone
+.ct_csm:
+    cmpi.b  #5, d3                          ; F3 PERC supplies all four independent frequencies
+    bne     .cmddone
+    move.b  (3,a1,d1.w), csm_rate
     bra     .cmddone
 .cmd_q:
     cmpi.b  #1, c_type(a6)                 ; FM channels only
@@ -13354,6 +13428,7 @@ ch_freq_send:
     bra     perc_freq_send
 .cfs_norm:
     clr.b   ch3_spc                        ; F3 not PERC -> special mode off
+    clr.b   csm_rate                       ; switching to an ordinary F3 voice disarms CSM
     bra     fm_freq_send
 ; F3 PERC note routing. a6=ch, d2=note. FIXED: (re)load the stored cluster, key all four. PITCHED: op1=note,
 ; op2=note+C.hi, op3=note+C.lo (a 0 nibble skips that voice); op4 (table TSP) handled elsewhere.
@@ -13702,6 +13777,11 @@ push_scb:
     btst    #0, Z80_BUSREQ
     bne.s   .w
     move.b  ch3_spc, Z80_RAM+$1FF6       ; PERC: CH3 special-mode flag -> Z80
+    bclr    #2, ym_testdirty
+    beq.s   .nocsm
+    move.b  csm_wire, Z80_RAM+$1FF7
+    move.b  csm_key, Z80_RAM+$1FF8
+.nocsm:
     move.b  scb_count, d0                ; --- PSG section ---
     move.b  d0, Z80_RAM+$1F01
     beq.s   .nopsg
@@ -15898,7 +15978,7 @@ clear_lfo_bank:                            ; NEW/cold boot: all software LFOs of
 ; clamp every pool index in the just-loaded song so a valid-checksum but wrongly-BUILT
 ; save (a buggy converter, a hand-edit) can't index outside the pools at play time --
 ; the engine reads phrase IN / chain phrase# / song chain# unclamped on the hot path.
-; Invalid refs go to $FF (empty); an out-of-range phrase command goes to 0 (none).
+; Invalid refs go to $FF (empty); an out-of-range phrase/table command goes to 0 (none).
 sanitize_song:
     movem.l d0-d1/a0, -(sp)
     lea     song, a0                       ; song cells: chain# < NCHAINS or $FF
@@ -15942,12 +16022,21 @@ sanitize_song:
     blo.s   .sz_p2
     move.b  #$FF, 1(a0)
 .sz_p2:
-    cmpi.b  #CMD_LAST+1, 2(a0)              ; command 0..CMD_LAST (alpha/beta included)
+    cmpi.b  #CMD_LAST+1, 2(a0)              ; command 0..CMD_LAST (alpha/beta/gamma included)
     blo.s   .sz_p3
     move.b  #0, 2(a0)
 .sz_p3:
     addq.l  #4, a0
     dbra    d0, .sz_ph
+    lea     tbl_ram+t_cmd, a0
+    move.w  #NTABLE*TBL_ROWS-1, d0
+.sz_tb:
+    cmpi.b  #CMD_LAST+1, (a0)
+    blo.s   .sz_t1
+    clr.b   (a0)
+.sz_t1:
+    addq.l  #TROW, a0
+    dbra    d0, .sz_tb
     bsr     sanitize_fm_ssg_pool            ; old records have AM=0/1; reject malformed reserved nibbles
     movem.l (sp)+, d0-d1/a0
     rts
@@ -16666,6 +16755,7 @@ dir_load_commit:
     move.b  (a1)+, (a2)+
     dbra    d1, .dlc_cn
     bsr     scatter_globals
+    bsr     ym_test_reset                   ; also disarm the old song's CSM during a CONT load
     clr.b   song_loop_active              ; successful song replacement cannot inherit old SONG bounds
     bsr     invalidate_patches              ; the loaded song replaced every instrument definition
     move.b  proj_groove, groove_sel
@@ -18750,7 +18840,7 @@ Exception:
 ; ============================================================
 str_title:  dc.b "GENMDDJ",0
 str_hint_fmgroup: dc.b "GROUP: CHORD UNISON OCTAVE POWER",0
-ver_str:    dc.b "V0.28",0                   ; app version (splash + ROM filename) -- bump +0.01 per release (V0.1, V0.11, V0.12, V0.14, V0.15, V0.16, ...; 0.13 skipped)
+ver_str:    dc.b "V0.29",0                   ; app version (splash + ROM filename) -- bump +0.01 per release (V0.1, V0.11, V0.12, V0.14, V0.15, V0.16, ...; 0.13 skipped)
 str_hdr_ph: dc.b "   NOTE IN CMD",0
 str_hdr_ch: dc.b "   PHR TSP    ",0
 str_hdr_sg: dc.b "   F1 F2 F3 F4 F5 F6 T1 T2 T3 NO",0

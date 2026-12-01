@@ -68,6 +68,8 @@ BANKS 1
 .DEFINE WV_OFF    $1FF4     ; 68k bumps this to stop the wave (park DAC, leave wave mode)
 .DEFINE WV_OLAST  $1FF5     ; last wave-off processed
 .DEFINE CH3_SPC   $1FF6     ; PERC: 1 = CH3 special mode (68k sets; Z80 ORs bit6 into $27)
+.DEFINE CSM_REQ   $1FF7     ; effective gamma rate: 0 = off; nonzero = Timer A high byte
+.DEFINE CSM_KEY   $1FF8     ; ordinary F3 $28 byte to restore when relinquishing CSM
 .DEFINE DAC_FM    $1FCE     ; 68k bumps to switch F6 DAC->FM: park + DISABLE $2B (the ONLY $2B-off path)
 .DEFINE DAC_FMLAST $1FCF    ; last DAC_FM processed
 ; --- sliced SCB executor state (Z80-local; the 68k never writes $1F70-$1F7F) ---
@@ -80,7 +82,8 @@ BANKS 1
 .DEFINE CT_PSG    $1F78     ; diag: total PSG bytes written (byte, wraps)
 .DEFINE CT_YM     $1F79     ; diag: total YM triples written (byte, wraps)
 .DEFINE CT_FEED   $1F7A     ; diag: total DAC bytes fed (word, wraps) -- the feed-rate probe
-.DEFINE CH3_LAST  $1F7C     ; mode bit actually applied to YM $27 (0 or $40)
+.DEFINE CH3_LAST  $1F7C     ; applied base mode (0 or $40); CSM temporarily overrides it with $80
+.DEFINE CSM_ACTIVE $1F7D    ; applied CSM rate (zero whenever KIT/WAVE owns Timer A)
 ; Timer A: rate = 53267/(1024-TA) Hz NTSC. 1024-TA=5 -> 10653 Hz ($24=$FE $25=$03).
 ; (Was 1024-TA=10 = 5327: the ceiling of the old polled feed; the tight loop paces higher.)
 .DEFINE TA_24     $FE
@@ -105,6 +108,9 @@ start:
     ld   (WV_OFF), a
     ld   (WV_OLAST), a
     ld   (CH3_SPC), a           ; CH3 special mode off at boot
+    ld   (CSM_REQ), a
+    ld   (CSM_KEY), a
+    ld   (CSM_ACTIVE), a
     ld   (DAC_FM), a            ; no DAC->FM (disable) request pending
     ld   (DAC_FMLAST), a
     ld   (SL_PSGN), a           ; sliced SCB executor idle
@@ -160,6 +166,7 @@ main:
     cp   d
     jr   z, mn_wtrig
     ld   d, a
+    call csm_release           ; restore the sample reload before the first DAC byte
     call dac_arm
 mn_wtrig:
     ld   a, (WV_TRIG)           ; new wave note (or per-tick re-arm)?
@@ -167,6 +174,7 @@ mn_wtrig:
     cp   (hl)
     jr   z, mn_woff
     ld   (hl), a
+    call csm_release           ; WAVE uses the same Timer A cadence as KIT
     call wave_arm
 mn_woff:
     ld   a, (WV_OFF)            ; sample/wave stop requested? (park only -- DAC stays enabled)
@@ -187,14 +195,28 @@ mn_scb:
     cp   b
     jr   z, mn_play
     ld   b, a
+    ld   a, (CSM_REQ)
+    or   a
+    call z, csm_release        ; a stop/mute/type change releases CSM before new key writes
     call scb_arm
+    ld   a, (D_PLAY)
+    or   a
+    jr   nz, mn_drain          ; DAC got the timer earlier in this pass: keep manual keying
+    ld   a, (CSM_REQ)
+    or   a
+    jr   nz, mn_csm_drain
 mn_drain:
     call scb_unit               ; not playing -> drain the whole list now (as the old scb_exec)
     jr   nz, mn_drain
+    jr   mn_play
+mn_csm_drain:
+    call csm_filter_f3          ; keep manual F3 keys off while hardware owns the retrigger
+    call scb_unit
+    jr   nz, mn_csm_drain
 mn_play:
     ld   a, (D_PLAY)            ; a sample/wave started -> switch to the paced tight loop
     or   a
-    jr   z, main
+    jp   z, csm_idle
     ld   a, $27                 ; park the YM address for the tight loop's quick clear
     ld   (YM_A0), a
     ; fall through
@@ -348,6 +370,96 @@ tt_next:
     or   a
     jp   nz, tight
     jp   main
+
+; CSM only acquires Timer A in the relaxed loop, after draining the patch/frequencies.
+; The timed loop never sees CSM reloads or pays for its key filtering.
+csm_idle:
+    ld   a, (CSM_REQ)
+    ld   hl, CSM_ACTIVE
+    cp   (hl)
+    jp   z, main
+    or   a
+    jr   z, csm_idle_release
+    ld   (hl), a
+    ld   hl, $2802              ; drop manual F3 keys so hardware pulses can retrigger all operators
+    call csm_write
+    call csm_stop_timer
+    ld   a, (CSM_ACTIVE)
+    ld   h, $24
+    ld   l, a                   ; Timer A 10-bit reload = xx << 2
+    call csm_write
+    ld   hl, $2500
+    call csm_write
+    ld   hl, $2781              ; CSM mode + start Timer A, no status flag needed
+    call csm_write
+    jp   main
+csm_idle_release:
+    call csm_release
+    jp   main
+
+csm_release:
+    ld   a, (CSM_ACTIVE)
+    or   a
+    ret  z
+    xor  a
+    ld   (CSM_ACTIVE), a
+    call csm_stop_timer
+    ld   hl, $2400+TA_24
+    call csm_write
+    ld   hl, $2500+TA_25
+    call csm_write
+    ld   h, $27
+    ld   l, e                   ; normal/split mode + start sample timer + clear flag
+    call csm_write
+    ld   a, (CSM_KEY)
+    ld   h, $28
+    ld   l, a
+    call csm_write              ; restore ordinary PERC key unless explicitly stopped/muted
+    ld   a, $27
+    ld   (YM_A0), a
+    ret
+
+csm_stop_timer:
+    ld   a, e
+    and  $40                    ; preserve the base CH3 split-frequency mode
+    or   $10                    ; stop Timer A and clear any stale overflow
+    ld   h, $27
+    ld   l, a
+    ; fall through
+csm_write:                      ; H=YM register, L=data. Only used off the paced loop.
+    ld   a, h
+    ld   (YM_A0), a
+    nop
+    nop
+    ld   a, l
+    ld   (YM_D0), a
+    .REPT 16
+    nop
+    .ENDR
+    ret
+
+csm_filter_f3:
+    ld   a, (SL_PSGN)
+    or   a
+    ret  nz
+    ld   a, (SL_YMN)
+    or   a
+    ret  z
+    ld   hl, (SL_YMP)
+    ld   a, (hl)
+    or   a
+    ret  nz                     ; only part 0 can contain the key register
+    inc  hl
+    ld   a, (hl)
+    cp   $28
+    ret  nz
+    inc  hl
+    ld   a, (hl)
+    and  $07
+    cp   $02
+    ret  nz
+    ld   (hl), $02              ; F3 key-off; let CSM, not a held manual key, make the next attack
+    ret
 
 ; ---- arm the sliced executor on a new SCB: snapshot counts + pointers, fold CH3 into $27 ----
 scb_arm:

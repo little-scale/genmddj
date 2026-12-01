@@ -588,11 +588,12 @@ parameter `xy` with **B-hold + D-pad**. Most take a two-digit hex parameter.
 
 **Extended YM2612 test commands**
 
-After `Z`, the PHRASE and TABLE command selectors contain two dedicated Greek-symbol commands. They are
+After `Z`, the PHRASE and TABLE command selectors contain three Greek-symbol commands. Alpha and beta are
 global YM2612 writes, despite being placed on one track, and are accepted only when the row's
-effective instrument is a genuine FM instrument or a valid F3 PERC instrument. In a TABLE, this
-check uses the table-owning channel's current instrument because TABLE rows do not store an
-instrument number.
+effective instrument is a genuine FM instrument or a valid F3 PERC instrument. For all three
+extended commands, a PHRASE row with a note uses that note's instrument. On a command-only
+PHRASE row or in a TABLE, the tracker uses the channel's current instrument. This lets you
+apply or clear a test effect mid-note without retriggering it.
 
 | Cmd | Register | Safe parameter bits | Suggested values |
 |---|---|---|---|
@@ -608,8 +609,24 @@ Start with low monitoring volume, particularly for `β20` / `β28`, because DAC 
 large clicks or unexpectedly loud output. Behaviour may differ between YM2612/YM3438 hardware
 and emulators.
 
-The extended glyph bank also reserves `γ` (gamma), `δ` (delta), `ε` (epsilon), `ζ` (zeta) and
-`θ` (theta), but these five symbols are not selectable commands and are rejected if encountered
+**`γxx` (gamma): CSM on F3 PERC.** Composite Sine Mode uses Timer A to send hardware key pulses
+to all four operators, using the PERC patch's split operator frequencies. It is a retrigger clock,
+not a replacement for the pitch fields. Enter it in a PHRASE or in a TABLE owned by F3 PERC.
+`γ00` returns to ordinary PERC. `01`–`FF` set the timer's high byte; larger values give faster
+pulses, nonlinearly. Try `γ80` (~104 Hz), `γC0` (~208 Hz) and `γF0` (~832 Hz) on NTSC;
+PAL is slightly slower. The extreme upper values can be loud or abrasive, so start with low
+monitoring volume. Try a held FIXED PERC note with a fast-attack BASE patch and compare against
+`γ00`. CSM pulses all four operators even if a PITCHED PERC patch normally selects fewer.
+Chips and emulator cores may sound different.
+
+CSM needs a keyed, audible F3 PERC voice. A cut or mute pauses it; Stop, transport restart, song
+load or switching F3 to ordinary FM clears it. KIT and WAVE have priority over Timer A: while
+either is streaming, F3 uses normal PERC keying; CSM returns when DAC playback ends if the F3
+note is still active and CSM is still set. v0.28 and older ROMs cannot play the Gamma command;
+use a separate copy of the save if you intend to go back to an older ROM.
+
+The extended glyph bank reserves `δ` (delta), `ε` (epsilon), `ζ` (zeta) and
+`θ` (theta), but these four symbols are not selectable commands and are rejected if encountered
 in song data.
 
 On a genuine **FM or PERC instrument**, `Bxy` overrides the instrument's stored FSWP for
